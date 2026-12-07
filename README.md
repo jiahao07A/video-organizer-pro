@@ -7,7 +7,7 @@
 
 ## 下载正式版
 
-预发布测试版本 **v0.0.1-rc1** 已修复重命名扩展名、重复入库、安装启动及设置覆盖问题：[下载安装包](https://github.com/jiahao07A/video-organizer-pro/releases/download/v0.0.1-rc1/VideoOrganizer-v0.0.1-rc1-setup-win-x64.exe) · [发布说明与校验文件](https://github.com/jiahao07A/video-organizer-pro/releases/tag/v0.0.1-rc1)。
+最新预发布测试版本 **v0.0.1-rc12**（2026-11-21 同版本重新打包）：集中修复全项目审查发现的媒体安全、交互、接口和性能问题，并补正应用内更新退出交接；最终完整测试 1317 项通过、0 失败。安装包 SHA-256：`a4475e013ba70c08da12b635751a18df61c54d576f70b970dbe70b0ea6290006`。[下载安装包](https://github.com/jiahao07A/video-organizer-pro/releases/download/v0.0.1-rc12/VideoOrganizer-v0.0.1-rc12-setup-win-x64.exe) · [发布说明与校验文件](https://github.com/jiahao07A/video-organizer-pro/releases/tag/v0.0.1-rc12)。已安装旧 RC12 的用户请重新下载并手动覆盖安装，同版本替换不会被识别为升级。
 
 当前正式版为 **v0.0.0**，提供 Windows x64 标准安装程序：
 
@@ -221,7 +221,7 @@ python build.py
 - 发布包清单审计：排除 API Key、设置、标签配置、数据库、日志、备份、缩略图缓存和真实视频
 - 隔离安装后的启动/退出与标准卸载流程冒烟
 
-已发布资产页面会记录安装包大小和 SHA-256。历史正式版 `v0.0.0` 完整测试结果为 `408 passed, 1 failed`：当时首次升级对话框 GUI 测试 `tests/test_startup_upgrade_gui.py::test_startup_upgrade_dialog_confirms_and_reports_progress` 在完整套件中超时。该数字仅记录历史发布状态；RC11 基线到 RC12 修复源码的分模块审查、修复、测试与平台边界见 [2026-11-21 全项目审查报告](docs/reviews/2026-11-21-project-review.md)，此前记录见 [2026-11-14 审查报告](docs/reviews/2026-11-14-project-review.md)。自动化测试通过不代表外部 AI 服务、所有视频编码、剪辑软件导入和所有文件系统权限组合都已覆盖。
+已发布资产页面会记录安装包大小和 SHA-256。历史正式版 `v0.0.0` 完整测试结果为 `408 passed, 1 failed`：当时首次升级对话框 GUI 测试 `tests/test_startup_upgrade_gui.py::test_startup_upgrade_dialog_confirms_and_reports_progress` 在完整套件中超时。该数字仅记录历史发布状态。最新预发布版 `v0.0.1-rc12`（2026-11-21 同版本重新打包）的最终完整测试为 **1317 项通过、0 失败、0 跳过**（显式启用压力场景），并完成真实冻结客户端更新、安装及原库/设置/备份保留验证。RC11 基线到 RC12 修复源码的分模块审查、修复、测试与平台边界见 [2026-11-21 全项目审查报告](docs/reviews/2026-11-21-project-review.md)，此前记录见 [2026-11-14 审查报告](docs/reviews/2026-11-14-project-review.md)。自动化测试通过不代表外部 AI 服务、所有视频编码、剪辑软件导入和所有文件系统权限组合都已覆盖。
 
 ## 项目结构
 
