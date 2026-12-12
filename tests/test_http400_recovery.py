@@ -35,6 +35,23 @@ def test_primary_recovers_and_records_once(service, tmp_path, monkeypatch):
     assert not result["failure_reasons"]
 
 
+def test_metrics_survive_unwritable_diagnostics(service, tmp_path, monkeypatch):
+    path = video(service, tmp_path)
+    clients(service, monkeypatch, main=[response()])
+    attempted = []
+
+    def reject_write(metrics):
+        attempted.append(metrics.job_id)
+        raise PermissionError("read-only")
+
+    monkeypatch.setattr("core.analysis_job_metrics.persist_job_metrics", reject_write)
+    result = service.run_analysis([path])
+    assert len(attempted) == 1
+    assert result["metrics_path"] == ""
+    assert result["metrics"]["api_success"] == result["metrics"]["api_attempts"] == 1
+    assert "API尝试 1" in result["message"]
+
+
 def test_fallback_initialization_failure_skips_without_request_budget(service, tmp_path, monkeypatch):
     path = video(service, tmp_path)
     configure(service, primary_extra_attempts=0, request_budget=1,

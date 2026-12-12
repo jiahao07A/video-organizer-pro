@@ -61,6 +61,145 @@ def test_detail_empty_tags_persist_in_real_database(service, tmp_path, widgets, 
         assert row['manual_override']
 
 
+@pytest.mark.parametrize("page", [MaterialLibraryView, WorkstationView])
+def test_catalog_switch_preserves_exact_targets_and_draft(service, tmp_path, widgets, monkeypatch, page):
+    paths = [insert_video(service, tmp_path, f"{n}.mp4") for n in range(3)]
+    service.replace_work_scope(paths, scan=False)
+    view = page(service)
+    widgets.append(view)
+    monkeypatch.setattr(page.__module__ + ".run_catalog_query",
+                        lambda parent, **kw: kw["on_ok"](kw["fn"]()))
+    view.load_data()
+    view.table_view.selectRow(1)
+    target = view._get_selected_paths()
+    assert len(target) == 1
+    view.detail_panel.summary_input.setPlainText("草稿")
+    view.view_switch_btn.click()
+    assert view._resolve_batch_targets() == target
+    view.view_switch_btn.click()
+    assert view._resolve_batch_targets() == target
+    assert view.detail_panel.summary_input.toPlainText() == "草稿"
+    view.view_switch_btn.click()
+    view.card_view.selectAll()
+    view.view_switch_btn.click()
+    assert set(view._get_selected_paths()) == set(paths)
+    view.table_view.clearSelection()
+    assert view.detail_panel.current_video is None
+    assert not view.detail_panel.storyboard_btn.isEnabled()
+
+
+@pytest.mark.parametrize("page", [MaterialLibraryView, WorkstationView])
+def test_catalog_reset_discards_late_detail(service, tmp_path, widgets, monkeypatch, page):
+    path = insert_video(service, tmp_path)
+    service.replace_work_scope([path], scan=False)
+    view = page(service)
+    widgets.append(view)
+    pending = []
+
+    def dispatch(parent, **kw):
+        if kw.get("worker_key") == "_detail_worker":
+            pending.append(kw["on_ok"])
+        else:
+            kw["on_ok"](kw["fn"]())
+
+    monkeypatch.setattr(page.__module__ + ".run_catalog_query", dispatch)
+    view.load_data()
+    view.table_view.selectRow(0)
+    view.search_input.setText("没有匹配项")
+    view._load_query_page()
+    assert view.model.rowCount() == 0
+    pending.pop()(service.get_video_detail(path))
+    assert view.detail_panel.current_video is None
+    assert not view.detail_panel.save_btn.isEnabled()
+    view.search_input.clear()
+    view.filter_panel.reset_filter()
+    assert view._filter_summary_text() == "未筛选"
+
+
+def test_detail_save_commits_pending_tag_and_discards_unsubmitted_input_on_switch(service, tmp_path, widgets):
+    paths = [insert_video(service, tmp_path, f"{i}.mp4") for i in range(2)]
+    panel = DetailPanel(service)
+    widgets.append(panel)
+    panel.load_video_data(service.get_video_detail(paths[0]))
+    panel.tags_widget.input_field.setText("甲，乙")
+    panel.save_btn.click()
+    assert service.get_video_detail(paths[0])["tags"] == ["old-tag", "甲", "乙"]
+    panel.tags_widget.input_field.setText("丢弃")
+    panel.load_video_data(service.get_video_detail(paths[1]))
+    assert not panel.tags_widget.input_field.text()
+
+
+def test_tag_replacement_counts_only_changed_rows_and_updates_groups(service, tmp_path):
+    paths = [insert_video(service, tmp_path, f"{i}.mp4") for i in range(3)]
+    service.db.execute_non_query("UPDATE videos SET tag_groups=? WHERE path=?",
+                                 ('{"subject":["old-tag"]}', paths[0]))
+    service.db.execute_non_query("UPDATE videos SET tags='[]' WHERE path=?", (paths[1],))
+    assert service.bulk_replace_tags("old-tag", "新词", paths[:2]) == 1
+    assert service.bulk_replace_tags("old-tag", "新词", paths[:2]) == 0
+    row = service.get_video_detail(paths[0])
+    assert row["tags"] == ["新词"]
+    assert "old-tag" not in row["tag_groups"].get("subject", [])
+    assert service.get_video_detail(paths[2])["tags"] == ["old-tag"]
+
+
+def test_mixed_edit_skips_review_and_rolls_back_on_write_failure(service, tmp_path, widgets, monkeypatch):
+    paths = [insert_video(service, tmp_path, f"{i}.mp4") for i in range(3)]
+    service.db.execute_non_query("UPDATE videos SET fingerprint_state='review' WHERE path=?", (paths[1],))
+    panel = DetailPanel(service)
+    widgets.append(panel)
+    rows = [service.get_video_detail(path) for path in paths]
+    panel.load_video_data(rows[1])
+    assert not panel.save_btn.isEnabled()
+    panel.load_video_data(rows)
+    panel.category_input.setCurrentText("新分类")
+    errors = []
+    monkeypatch.setattr(QMessageBox, "critical", lambda *args: errors.append(args[-1]))
+    service.db.execute_non_query(
+        "CREATE TRIGGER reject_edit BEFORE UPDATE OF category ON videos WHEN OLD.filename='2.mp4' "
+        "BEGIN SELECT RAISE(ABORT, 'test abort'); END"
+    )
+    panel.save_btn.click()
+    assert errors and "test abort" in errors[0]
+    assert [service.get_video_detail(p)["category"] for p in paths] == ["Other"] * 3
+    service.db.execute_non_query("DROP TRIGGER reject_edit")
+    panel.save_btn.click()
+    assert [service.get_video_detail(p)["category"] for p in paths] == ["新分类", "Other", "新分类"]
+
+
+def test_late_recommendation_does_not_modify_another_video(service, tmp_path, widgets, monkeypatch):
+    panel = DetailPanel(service)
+    widgets.append(panel)
+    rows = [service.get_video_detail(insert_video(service, tmp_path, f"{n}.mp4")) for n in range(2)]
+    pending = []
+    monkeypatch.setattr("gui.workers.io_worker.run_io_job", lambda parent, **kwargs: pending.append(kwargs))
+    monkeypatch.setattr("PySide6.QtWidgets.QInputDialog.getItem", lambda *args: pytest.fail("显示了旧推荐"))
+    panel.load_video_data(rows[0])
+    panel.ai_rec_btn.click()
+    panel.load_video_data(rows[1])
+    pending[0]["on_ok"]([{"tag": "旧推荐", "reason": "测试"}])
+    assert panel.tags_widget.tags == ["old-tag"]
+    assert panel.ai_rec_btn.isEnabled()
+
+
+@pytest.mark.parametrize("page", [MaterialLibraryView, WorkstationView])
+def test_pending_filter_never_processes_hidden_selection(service, tmp_path, widgets, monkeypatch, page):
+    paths = [insert_video(service, tmp_path, f"{i}.mp4") for i in range(2)]
+    service.replace_work_scope(paths, scan=False)
+    view = page(service)
+    widgets.append(view)
+    monkeypatch.setattr(page.__module__ + ".run_catalog_query",
+                        lambda parent, **kw: kw["on_ok"](kw["fn"]()))
+    view.load_data()
+    view.table_view.selectRow(0)
+    view.search_input.setText(view.model.videos[1]["filename"])
+    snapshot = view._resolve_batch_snapshot()
+    assert snapshot.selected_count == snapshot.visible_count == 1
+    assert snapshot.target_count == 0
+    view.table_view.clearSelection()
+    assert view._resolve_batch_targets() == [view.model.videos[1]["path"]]
+    view._query_debounce.stop()
+
+
 class SignalStub:
     def connect(self, callback):
         pass

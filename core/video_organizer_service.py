@@ -1298,28 +1298,63 @@ class DatabaseManager:
                     cursor.execute("UPDATE tags_library SET usage_count = ? WHERE tag_name = ?", (count, tag))
                 conn.commit()
 
-    def bulk_replace_tags(self, old_tag: str, new_tag: str, selected_paths: Optional[List[str]] = None):
-        """
-        数据库级批量替换视频标签（替换后走别名归一，落库写标准词）。
-        selected_paths 为 None 时全库；为列表时仅替换这些路径（规范化匹配）。
-        """
+    def edit_video_rows(self, paths, updates, *, merge_tags=False, replacement=None):
+        """仅写入手工编辑字段。整批编辑、标签组和使用次数共用一个事务。"""
         from core.tag_normalize import normalize_flat_tags
 
-        alias_map = self.get_synonyms()
-        videos = self.get_all_videos()
-        allow = None
-        if selected_paths is not None:
-            allow = {normalize_work_path(p) for p in selected_paths if p}
-        for video in videos:
-            if allow is not None:
-                if normalize_work_path(video.get("path", "")) not in allow:
-                    continue
-            tags = video.get("tags", [])
-            if old_tag in tags:
-                new_tags = [new_tag if t == old_tag else t for t in tags]
-                new_tags = normalize_flat_tags(new_tags, alias_map)
-                video["tags"] = new_tags
-                self.upsert_video(video)
+        changed = 0
+        with self.lock:
+            rows = self.get_videos_by_paths(paths) if paths is not None else self.get_all_videos()
+            if paths is not None and len(rows) != len({self._normalized_lookup_path(p) for p in paths}):
+                raise ValueError("部分素材已移出素材库，请刷新后再试。")
+            aliases = self.get_synonyms()
+            with self._managed_connection() as conn:
+                dimensions = {r["tag_name"]: r["dimension"] for r in conn.execute(
+                    "SELECT tag_name, dimension FROM tags_library"
+                )}
+                for row in rows:
+                    old = row.get("tags") or []
+                    fields = {key: updates[key] for key in ("category", "summary", "transcription", "status")
+                              if key in updates}
+                    if replacement is not None:
+                        before, after = replacement
+                        if before not in old:
+                            continue
+                        tags = normalize_flat_tags([after if t == before else t for t in old], aliases)
+                        if tags == old:
+                            continue
+                    elif "tags" in updates:
+                        tags = normalize_flat_tags((old if merge_tags else []) + list(updates["tags"]), aliases)
+                    else:
+                        tags = old
+                    if tags != old:
+                        groups = {key: [t for t in values if t in tags]
+                                  for key, values in (row.get("tag_groups") or {}).items()
+                                  if isinstance(values, list)}
+                        for tag in tags:
+                            group = dimensions.get(tag)
+                            if tag not in old and group:
+                                groups.setdefault(group, []).append(tag)
+                        fields["tags"] = json.dumps(tags, ensure_ascii=False)
+                        fields["tag_groups"] = json.dumps(groups, ensure_ascii=False)
+                        conn.executemany(
+                            "UPDATE tags_library SET usage_count=MAX(0,COALESCE(usage_count,0)+?) WHERE tag_name=?",
+                            [(1 if tag in tags else -1, tag) for tag in set(tags) ^ set(old)],
+                        )
+                    fields["manual_override"] = 1
+                    assignments = ", ".join(f"{key}=?" for key in fields)
+                    result = conn.execute(
+                        f"UPDATE videos SET {assignments} WHERE id=? AND path=? AND duplicate_of IS NULL "
+                        "AND COALESCE(fingerprint_state,'') <> 'review' AND content_version IS ?",
+                        (*fields.values(), row["id"], row["path"], row.get("content_version")),
+                    )
+                    if result.rowcount != 1:
+                        raise ValueError("素材状态已变化，请刷新后再试。")
+                    changed += 1
+        return changed
+
+    def bulk_replace_tags(self, old_tag: str, new_tag: str, selected_paths: Optional[List[str]] = None):
+        return self.edit_video_rows(selected_paths, {}, replacement=(old_tag, new_tag))
 
     # --- 同义词管理 (V6.0) ---
     def get_synonyms(self) -> Dict[str, str]:
@@ -4633,16 +4668,17 @@ class VideoOrganizerService:
 
     @traced('catalog.update_metadata')
     def update_video_metadata(self, path: str, updates: Dict):
-        """更新视频元数据并持久化到数据库"""
-        if not self.filter_processable_paths([path]):
+        """更新单条视频的可编辑元数据。"""
+        if not self.edit_video_metadata([path], updates):
             raise ValueError('重复副本或内容变化待核对，不能修改内容标签或分析字段。')
-        item = self.db.get_video_by_path(path)
-        if item:
-            item.update(updates)
-            item['timestamp'] = datetime.now().isoformat()
-            item['manual_override'] = True
-            self.db.upsert_video(item)
-            self.invalidate_video_memory_cache()
+
+    def edit_video_metadata(self, paths, updates, *, merge_tags=False):
+        allowed = self.filter_processable_paths(paths)
+        if not allowed:
+            return 0
+        count = self.db.edit_video_rows(allowed, updates, merge_tags=merge_tags)
+        self.invalidate_video_memory_cache()
+        return count
 
     def delete_videos(self, paths: List[str]):
         """取消入库：从数据库中删除视频记录（不删磁盘文件）。"""
@@ -4690,11 +4726,11 @@ class VideoOrganizerService:
         """批量替换标签；selected_paths 限定操作目标集（None=全库，兼容旧调用）。"""
         selected_paths = self.filter_processable_paths(selected_paths if selected_paths is not None
             else [row['path'] for row in self.db.get_all_videos()])
-        self.db.bulk_replace_tags(old_tag, new_tag, selected_paths=selected_paths)
-        self.db.refresh_tag_usage_counts()
-        self.invalidate_video_memory_cache()
-        scope = "全库" if selected_paths is None else f"{len(selected_paths)} 条目标"
-        self.log(f"已将标签 '{old_tag}' 批量替换为 '{new_tag}'（{scope}）")
+        changed = self.db.bulk_replace_tags(old_tag, new_tag, selected_paths=selected_paths)
+        if changed:
+            self.invalidate_video_memory_cache()
+        self.log(f"已将标签 '{old_tag}' 批量替换为 '{new_tag}'，实际修改 {changed} 条。")
+        return changed
 
     def request_cancel_analysis(self) -> None:
         """协作式取消分析任务。"""
@@ -5427,7 +5463,6 @@ class VideoOrganizerService:
         try:
             sampler.stop()
             metrics.record_phase("analysis_total", time.monotonic() - analysis_started)
-            metrics_path = persist_job_metrics(metrics)
             metrics_snap = metrics.snapshot()
             rates = metrics_snap.get("rates") or {}
             msg += (
@@ -5439,6 +5474,7 @@ class VideoOrganizerService:
                 f"，均API/条 {rates.get('avg_api_attempts_per_item', 0)}）"
             )
             self.log(metrics.summary_line(), force_ui=True)
+            metrics_path = persist_job_metrics(metrics)
             if metrics_path:
                 self.log(f"指标已写入: {metrics_path}", force_ui=True)
         except Exception as e:

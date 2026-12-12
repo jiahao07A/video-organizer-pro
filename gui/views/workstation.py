@@ -9,7 +9,8 @@ from PySide6.QtWidgets import (
     QDialog, QFileDialog, QTreeView, QListView as QtListView, QCheckBox,
     QToolButton, QSizePolicy, QTableWidget, QTableWidgetItem, QDialogButtonBox,
 )
-from PySide6.QtCore import Qt, Signal, QItemSelectionModel, QEvent, QObject, QTimer
+from PySide6.QtCore import Qt, Signal, QEvent, QObject, QTimer
+from gui.services.catalog_selection import catalog_targets, filter_summary, switch_catalog_view
 from PySide6.QtGui import QKeySequence, QShortcut
 from ..widgets.filter_panel import FilterPanel
 from ..widgets.detail_panel import DetailPanel
@@ -527,6 +528,8 @@ class WorkstationView(QWidget):
         self._wire_selection_ux(self.card_view)
 
         self.detail_panel = DetailPanel(self.service)
+        self.proxy_model.modelReset.connect(self._clear_detail)
+        self.detail_panel.reject_write = self._reject_busy_operation
         self.detail_panel.data_changed.connect(self.load_data)
         self.detail_panel.setMinimumWidth(320)
 
@@ -665,19 +668,10 @@ class WorkstationView(QWidget):
 
     def _resolve_batch_snapshot(self):
         """解析一次操作目标集快照，供摘要、确认和执行共用。"""
-        return self.service.resolve_operation_target_snapshot(
-            self._get_selected_paths(),
-            self._get_visible_paths(),
-            scope_paths=self._scope_paths(),
-        )
+        return catalog_targets(self, self._scope_paths())
 
     def _filter_summary_text(self) -> str:
-        params = self._current_filter_params()
-        active = any(
-            bool(value) and value not in ([], (), "")
-            for value in params.values()
-        )
-        return "筛选已启用" if active else "未筛选"
+        return filter_summary(self._current_filter_params())
 
     def _format_operation_target_snapshot(self, snapshot) -> str:
         source = (
@@ -882,28 +876,11 @@ class WorkstationView(QWidget):
 
     def apply_default_view(self):
         mode = self.settings.get("ui_preferences", {}).get("default_view", "list")
-        if mode == "card":
-            self.view_switch_btn.setChecked(True)
-            self.view_stack.setCurrentWidget(self.card_view)
-            self.view_switch_btn.setText("切换列表")
-        else:
-            self.view_switch_btn.setChecked(False)
-            self.view_stack.setCurrentIndex(0)
-            self.view_switch_btn.setText("切换视图")
+        self.view_switch_btn.setChecked(mode == "card")
+        self.toggle_view_mode()
 
     def toggle_view_mode(self):
-        if self.view_switch_btn.isChecked():
-            self.card_view.selectionModel().clearSelection()
-            for idx in self.table_view.selectionModel().selectedRows():
-                self.card_view.selectionModel().select(idx, QItemSelectionModel.Select | QItemSelectionModel.Rows)
-            self.view_stack.setCurrentWidget(self.card_view)
-            self.view_switch_btn.setText("切换列表")
-        else:
-            self.table_view.selectionModel().clearSelection()
-            for idx in self.card_view.selectionModel().selectedIndexes():
-                self.table_view.selectionModel().select(idx, QItemSelectionModel.Select | QItemSelectionModel.Rows)
-            self.view_stack.setCurrentIndex(0)
-            self.view_switch_btn.setText("切换视图")
+        switch_catalog_view(self, self.view_switch_btn.isChecked())
 
     def filter_text_changed(self, text):
         self._filter_params = dict(self._filter_params)
@@ -957,7 +934,7 @@ class WorkstationView(QWidget):
             self.status_label.setText("正在查询工作范围…")
 
         def on_ok(page):
-            if generation != self._query_generation:
+            if self._query_pending or generation != self._query_generation:
                 return
             self._page_loading = False
             if reset:
@@ -973,7 +950,7 @@ class WorkstationView(QWidget):
             self.status_message.emit(self.status_label.text())
 
         def on_fail(message):
-            if generation != self._query_generation:
+            if self._query_pending or generation != self._query_generation:
                 return
             self._page_loading = False
             self.status_label.setText(f"查询失败：{message}")
@@ -1076,15 +1053,18 @@ class WorkstationView(QWidget):
         self._load_query_page(reset=True)
 
 
+    def _clear_detail(self):
+        self._detail_generation += 1
+        self.detail_panel.clear_video_data()
+
     def on_selection_changed(self, selected, deselected):
         self._refresh_operation_target_summary()
-        self._detail_generation += 1
+        self._clear_detail()
         generation = self._detail_generation
         if self.view_stack.currentWidget() == self.card_view:
             indexes = self.card_view.selectionModel().selectedIndexes()
         else:
             indexes = self.table_view.selectionModel().selectedRows()
-        self.detail_panel.save_btn.setEnabled(False)
         if not indexes:
             return
         rows = sorted(set(idx.row() for idx in indexes))
@@ -1165,12 +1145,14 @@ class WorkstationView(QWidget):
             )
             return
         old_tag, ok1 = QInputDialog.getText(self, "批量替换标签", "请输入要替换的原标签:")
+        old_tag = old_tag.strip()
         if not ok1 or not old_tag:
             return
 
         new_tag, ok2 = QInputDialog.getText(self, "批量替换标签", f"将 '{old_tag}' 替换为:")
         if not ok2:
             return
+        new_tag = new_tag.strip()
 
         reply = QMessageBox.question(
             self, "确认替换",
@@ -1180,9 +1162,14 @@ class WorkstationView(QWidget):
             QMessageBox.Yes | QMessageBox.No,
         )
         if reply == QMessageBox.Yes and not self._reject_busy_operation():
-            self.service.bulk_replace_tags(old_tag, new_tag, selected_paths=targets)
-            self.load_data()
-            QMessageBox.information(self, "成功", f"已在 {len(targets)} 条目标中完成替换。")
+            try:
+                changed = self.service.bulk_replace_tags(old_tag, new_tag, selected_paths=targets)
+            except Exception as exc:
+                QMessageBox.critical(self, "替换失败", str(exc))
+                return
+            if changed:
+                self.load_data()
+            QMessageBox.information(self, "替换结果", f"选中范围共 {len(targets)} 条，实际修改 {changed} 条。")
 
     def background_scan_work_scope(self, reason: str = "扫盘入库"):
         """后台扫描当前工作范围并入库。"""
@@ -1359,12 +1346,9 @@ class WorkstationView(QWidget):
         """右键：仅分析当前列表选中（非「可见全部」回退）。"""
         if self._reject_busy_operation():
             return
-        paths = self._get_selected_paths()
-        if not paths:
+        snapshot = self._resolve_batch_snapshot()
+        if not snapshot.selected_paths or not snapshot.target_paths:
             return
-        snapshot = self.service.resolve_operation_target_snapshot(
-            paths, paths, scope_paths=self._scope_paths(),
-        )
         self._confirm_and_start_analysis(list(snapshot.target_paths), snapshot)
 
     def delete_selected(self):
