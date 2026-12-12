@@ -558,6 +558,8 @@ class SettingsView(QWidget):
         scroll.setFrameShape(QFrame.NoFrame)
         content = QWidget()
         content_layout = QVBoxLayout(content)
+        # 外层页面已有水平留白，为窄窗口的垂直滚动条保留空间。
+        content_layout.setContentsMargins(2, 8, 2, 8)
         content_layout.setSpacing(12)
         for group in groups:
             if group is None:
