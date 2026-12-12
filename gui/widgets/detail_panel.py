@@ -23,7 +23,9 @@ class DetailPanel(QWidget):
         self.service = service
         self.settings = service.settings
         self.current_video = None # 可以是单个 dict 或 list
+        self.reject_write = None
         self.setup_ui()
+        self.recovery_detail_btn.setEnabled(False)
         self.apply_field_preferences()
 
     def setup_ui(self):
@@ -115,7 +117,7 @@ class DetailPanel(QWidget):
 
         # 批量设置
         self.merge_tags_cb = QCheckBox("合并标签 (不覆盖原有标签)")
-        self.merge_tags_cb.setChecked(True)
+        self.merge_tags_cb.setChecked(False)
         layout.addWidget(self.merge_tags_cb)
 
         # 3. 保存按钮
@@ -250,42 +252,41 @@ class DetailPanel(QWidget):
         if self.current_video.get('duplicate_of') or self.current_video.get('fingerprint_state') == 'review':
             return
             
-        current_tags = self.tags_widget.tags
+        if not self.ai_rec_btn.isEnabled():
+            return
+        from ..workers.io_worker import run_io_job
+        video = self.current_video
+        current_tags = list(self.tags_widget.tags)
         self.ai_rec_btn.setText("推荐中...")
         self.ai_rec_btn.setEnabled(False)
         
-        # 使用线程避免 UI 卡死
-        from PySide6.QtCore import QThread, Signal
-        class RecWorker(QThread):
-            finished = Signal(list)
-            def __init__(self, ai, tags):
-                super().__init__()
-                self.ai = ai
-                self.tags = tags
-            def run(self):
-                res = self.ai.recommend_tags(self.tags)
-                self.finished.emit(res)
-        
-        self.worker = RecWorker(self.service.ai, current_tags)
+        def on_fail(message):
+            self._refresh_actions()
+            if self.current_video is video:
+                QMessageBox.warning(self, "标签推荐失败", message)
+
         def on_finished(recs):
-            self.ai_rec_btn.setText("AI 推荐标签")
-            self.ai_rec_btn.setEnabled(True)
+            self._refresh_actions()
+            if self.current_video is not video:
+                return
+            recs = [r for r in (recs or []) if isinstance(r, dict) and isinstance(r.get("tag"), str) and r["tag"].strip()]
             if not recs:
                 QMessageBox.information(self, "结果", "未找到相关的标签推荐。")
                 return
                 
             # 弹出选择对话框
-            rec_texts = [f"{r['tag']} ({r['reason']})" for r in recs]
+            rec_texts = [f"{r['tag']} ({r.get('reason', '')})" for r in recs]
             from PySide6.QtWidgets import QInputDialog
             item, ok = QInputDialog.getItem(self, "AI 标签推荐", "选择要添加的标签:", rec_texts, 0, False)
-            if ok and item:
-                tag_name = item.split(" (")[0]
+            if ok and item in rec_texts and self.current_video is video:
+                tag_name = recs[rec_texts.index(item)]["tag"].strip()
                 if tag_name not in self.tags_widget.tags:
                     self.tags_widget.add_tag_chip(tag_name)
                     self.tags_widget.tags_changed.emit(self.tags_widget.tags)
 
-        self.worker.finished.connect(on_finished)
-        self.worker.start()
+        self.storyboard_btn.setEnabled(False)
+        ai = self.service.ai
+        run_io_job(self, fn=lambda: ai.recommend_tags(current_tags), on_ok=on_finished, on_fail=on_fail)
 
     def generate_storyboard(self):
         """为当前视频生成故事板"""
@@ -293,7 +294,8 @@ class DetailPanel(QWidget):
             return
             
         path = self.current_video.get("path")
-        if not path: return
+        if not path or not self.storyboard_btn.isEnabled():
+            return
         
         from PySide6.QtWidgets import QFileDialog
         out_path, _ = QFileDialog.getSaveFileName(self, "保存故事板", os.path.splitext(path)[0] + "_storyboard.pdf", "PDF Files (*.pdf);;Image Files (*.jpg *.png)")
@@ -301,23 +303,22 @@ class DetailPanel(QWidget):
         if out_path:
             from ..workers.io_worker import run_io_job
 
-            path = self.current_video.get("path")
-
             def job():
                 return self.service.generate_storyboard(path, out_path)
 
             def on_ok(success):
-                self.storyboard_btn.setEnabled(True)
+                self._refresh_actions()
                 if success:
                     QMessageBox.information(self, "成功", f"故事板已生成并保存至:\n{out_path}")
                 else:
                     QMessageBox.critical(self, "失败", "故事板生成失败，请检查日志。")
 
             def on_fail(msg):
-                self.storyboard_btn.setEnabled(True)
+                self._refresh_actions()
                 QMessageBox.critical(self, "失败", msg or "故事板生成失败")
 
             self.storyboard_btn.setEnabled(False)
+            self.ai_rec_btn.setEnabled(False)
             run_io_job(
                 self, fn=job, on_ok=on_ok, on_fail=on_fail,
                 busy_message="正在生成故事板…",
@@ -334,15 +335,55 @@ class DetailPanel(QWidget):
         from gui.widgets.recovery_controls import AnalysisFailureCenterDialog
         AnalysisFailureCenterDialog(self.service, paths=[self.current_video.get("path")], parent=self).exec()
 
+    @staticmethod
+    def _editable(row):
+        return not row.get("duplicate_of") and row.get("fingerprint_state") != "review"
+
+    def _refresh_actions(self):
+        single = isinstance(self.current_video, dict)
+        busy = getattr(self, "_io_worker", None) is not None
+        enabled = single and self._editable(self.current_video) and not busy
+        if not busy:
+            self.ai_rec_btn.setText("AI 推荐标签")
+        self.ai_rec_btn.setEnabled(enabled)
+        self.storyboard_btn.setEnabled(enabled)
+        self.recovery_detail_btn.setEnabled(single)
+        if not single:
+            self.recovery_detail_btn.setText("分析失败详情与历史")
+
+    def clear_video_data(self):
+        self.current_video = None
+        self.save_btn.setEnabled(False)
+        self._refresh_actions()
+        self.batch_info.hide()
+        self.filename_label.setText("-")
+        self.management_label.clear()
+        self.management_label.setToolTip("")
+        self.category_input.setCurrentText("")
+        self.tags_widget.input_field.clear()
+        self.tags_widget.set_tags([])
+        self.tags_widget.setToolTip("")
+        self.summary_input.clear()
+        self.transcript_input.clear()
+        self.media_preview.set_media(None)
+
     def load_video_data(self, video_data):
         """填充数据到面板，支持单选或多选"""
+        self.tags_widget.input_field.clear()
+        self.management_label.setToolTip("")
+        self.tags_widget.setToolTip("")
         if isinstance(video_data, list):
+            if not isinstance(self.current_video, list):
+                self.merge_tags_cb.setChecked(True)
             self.management_label.clear()
             self.current_video = video_data
-            count = len(video_data)
-            self.batch_info.setText(f"正在批量编辑 {count} 个视频")
+            self._refresh_actions()
+            count = sum(self._editable(row) for row in video_data)
+            skipped = len(video_data) - count
+            suffix = f"，跳过 {skipped} 个副本或待核对项" if skipped else ""
+            self.batch_info.setText(f"正在批量编辑 {count} 个视频{suffix}")
             self.batch_info.setVisible(True)
-            self.save_btn.setEnabled(True)
+            self.save_btn.setEnabled(count > 0)
             
             self.filename_label.setText("多个视频...")
             self.category_input.setCurrentText("")
@@ -356,9 +397,11 @@ class DetailPanel(QWidget):
             return
 
         # 单选模式
+        if not isinstance(self.current_video, dict):
+            self.merge_tags_cb.setChecked(False)
         self.current_video = video_data
         self.batch_info.setVisible(False)
-        self.save_btn.setEnabled(True)
+        self._refresh_actions()
         self.summary_input.setEnabled(True)
         self.transcript_input.setEnabled(True)
         
@@ -375,7 +418,7 @@ class DetailPanel(QWidget):
         if video_data.get('duplicate_of'):
             originals = self.service.db.execute_query('SELECT path FROM videos WHERE id=?', (video_data['duplicate_of'],))
             self.management_label.setText(self.management_label.text() + '\n原记录：' + (originals[0]['path'] if originals else '原记录已取消入库'))
-        self.save_btn.setEnabled(not video_data.get('duplicate_of'))
+        self.save_btn.setEnabled(self._editable(video_data))
         from core.analysis_failures import failure_state_label
         recovery_state = video_data.get("recovery_state")
         self.recovery_detail_btn.setText((failure_state_label(recovery_state) if recovery_state else "分析失败详情") + " · 查看历史与处理")
@@ -468,10 +511,6 @@ class DetailPanel(QWidget):
         self.summary_input.setPlainText(video_data.get("summary", ""))
         self.transcript_input.setPlainText(video_data.get("transcription", ""))
         
-        processable = not video_data.get('duplicate_of') and video_data.get('fingerprint_state') != 'review'
-        self.ai_rec_btn.setEnabled(processable)
-        self.storyboard_btn.setEnabled(processable)
-
         # 素材预览
         path = video_data.get("path")
         if hasattr(self, "media_preview"):
@@ -479,53 +518,36 @@ class DetailPanel(QWidget):
 
     def save_changes(self):
         """保存修改到数据库"""
-        if not self.current_video:
+        if not self.current_video or not self.save_btn.isEnabled():
+            return
+        if self.reject_write and self.reject_write():
             return
             
         # 获取输入
         new_category = self.category_input.currentText()
-        new_tags = self.tags_widget.tags
+        self.tags_widget.add_tag_from_input()
+        new_tags = list(self.tags_widget.tags)
         merge_tags = self.merge_tags_cb.isChecked()
         
         try:
+            updates = {"status": "edited"}
+            if new_tags or not merge_tags:
+                updates["tags"] = new_tags
             if isinstance(self.current_video, list):
-                # 批量更新
-                for item in self.current_video:
-                    updates = {"manual_override": True, "status": "edited"}
-                    if new_category:
-                        updates["category"] = new_category
-                    if new_tags or not merge_tags:
-                        if merge_tags:
-                            existing = set(item.get("tags", []))
-                            updates["tags"] = list(existing.union(set(new_tags)))
-                        else:
-                            updates["tags"] = new_tags
-                    
-                    self.service.update_video_metadata(item.get("path"), updates)
-                QMessageBox.information(self, "成功", f"已批量更新 {len(self.current_video)} 个视频。")
+                if new_category:
+                    updates["category"] = new_category
+                paths = [row["path"] for row in self.current_video if self._editable(row)]
+                count = self.service.edit_video_metadata(paths, updates, merge_tags=merge_tags)
+                message = f"已更新 {count} 个视频，跳过 {len(self.current_video) - count} 个。"
             else:
-                # 单个更新
-                new_summary = self.summary_input.toPlainText()
-                new_transcript = self.transcript_input.toPlainText()
-                
-                updates = {
-                    "category": new_category,
-                    "summary": new_summary,
-                    "transcription": new_transcript,
-                    "manual_override": True,
-                    "status": "edited"
-                }
-                
-                if new_tags or not merge_tags:
-                    if merge_tags:
-                        existing = set(self.current_video.get("tags", []))
-                        updates["tags"] = list(existing.union(set(new_tags)))
-                    else:
-                        updates["tags"] = new_tags
-                        
-                self.service.update_video_metadata(self.current_video.get("path"), updates)
-                QMessageBox.information(self, "成功", "视频信息已保存。")
-            
+                updates.update(category=new_category, summary=self.summary_input.toPlainText(),
+                               transcription=self.transcript_input.toPlainText())
+                count = self.service.edit_video_metadata([self.current_video["path"]], updates, merge_tags=merge_tags)
+                message = "视频信息已保存。"
+            if count:
+                QMessageBox.information(self, "成功", message)
+            else:
+                QMessageBox.warning(self, "未保存", "所选素材为副本或内容变化待核对，请刷新后检查。")
             self.data_changed.emit()
         except Exception as e:
             QMessageBox.critical(self, "错误", f"保存失败: {str(e)}")

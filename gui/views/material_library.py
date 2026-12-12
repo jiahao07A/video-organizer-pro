@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (
     QHeaderView, QAbstractItemView, QMessageBox,
 )
 from PySide6.QtCore import Qt, Signal, QEvent, QObject, QTimer
+from gui.services.catalog_selection import catalog_targets, filter_summary, switch_catalog_view
 from PySide6.QtGui import QKeySequence, QShortcut
 from ..widgets.filter_panel import FilterPanel
 from ..widgets.detail_panel import DetailPanel
@@ -201,6 +202,8 @@ class MaterialLibraryView(QWidget):
 
         self.splitter.addWidget(self.view_stack)
         self.detail_panel = DetailPanel(self.service)
+        self.proxy_model.modelReset.connect(self._clear_detail)
+        self.detail_panel.reject_write = lambda: self._reject_workstation_busy("保存修改")
         self.detail_panel.data_changed.connect(self.load_data)
         self.detail_panel.setMinimumWidth(320)
         self.splitter.addWidget(self.detail_panel)
@@ -280,14 +283,8 @@ class MaterialLibraryView(QWidget):
 
     def apply_default_view(self):
         mode = self.settings.get("ui_preferences", {}).get("default_view", "list")
-        if mode == "card":
-            self.view_switch_btn.setChecked(True)
-            self.view_stack.setCurrentWidget(self.card_view)
-            self.view_switch_btn.setText("切换列表")
-        else:
-            self.view_switch_btn.setChecked(False)
-            self.view_stack.setCurrentIndex(0)
-            self.view_switch_btn.setText("切换视图")
+        self.view_switch_btn.setChecked(mode == "card")
+        self.toggle_view_mode()
 
     def apply_theme(self, theme=None):
         if theme is None:
@@ -300,12 +297,7 @@ class MaterialLibraryView(QWidget):
         self.filter_panel.setVisible(self.filter_btn.isChecked())
 
     def toggle_view_mode(self):
-        if self.view_switch_btn.isChecked():
-            self.view_stack.setCurrentWidget(self.card_view)
-            self.view_switch_btn.setText("切换列表")
-        else:
-            self.view_stack.setCurrentIndex(0)
-            self.view_switch_btn.setText("切换视图")
+        switch_catalog_view(self, self.view_switch_btn.isChecked())
 
     def filter_text_changed(self, text):
         self._filter_params = dict(self._filter_params)
@@ -366,7 +358,7 @@ class MaterialLibraryView(QWidget):
             self.status_label.setText("正在查询素材库…")
 
         def on_ok(page):
-            if generation != self._query_generation:
+            if self._query_pending or generation != self._query_generation:
                 return
             self._page_loading = False
             if reset:
@@ -381,7 +373,7 @@ class MaterialLibraryView(QWidget):
             self.status_message.emit(self.status_label.text())
 
         def on_fail(message):
-            if generation != self._query_generation:
+            if self._query_pending or generation != self._query_generation:
                 return
             self._page_loading = False
             self.status_label.setText(f"查询失败：{message}")
@@ -492,19 +484,10 @@ class MaterialLibraryView(QWidget):
 
     def _resolve_batch_snapshot(self):
         """解析一次素材库操作目标集快照，供摘要、确认和执行共用。"""
-        return self.service.resolve_operation_target_snapshot(
-            self._get_selected_paths(),
-            self._get_visible_paths(),
-            scope_paths=None,
-        )
+        return catalog_targets(self)
 
     def _filter_summary_text(self) -> str:
-        params = self._current_filter_params()
-        active = any(
-            bool(value) and value not in ([], (), "")
-            for value in params.values()
-        )
-        return "筛选已启用" if active else "未筛选"
+        return filter_summary(self._current_filter_params())
 
     def _format_operation_target_snapshot(self, snapshot) -> str:
         source = (
@@ -535,7 +518,12 @@ class MaterialLibraryView(QWidget):
         return list(self._resolve_batch_snapshot().target_paths)
 
     def mark_selected_reviewed(self):
-        self.service.media_registry.mark_reviewed(self._resolve_batch_targets())
+        if self._reject_workstation_busy("标记已核对"):
+            return
+        paths = self._resolve_batch_targets()
+        if not paths:
+            return
+        self.service.media_registry.mark_reviewed(paths)
         self.service.invalidate_video_memory_cache()
         self.load_data()
 
@@ -567,15 +555,18 @@ class MaterialLibraryView(QWidget):
         self.load_data()
         self.work_scope_changed.emit()
 
+    def _clear_detail(self):
+        self._detail_generation += 1
+        self.detail_panel.clear_video_data()
+
     def on_selection_changed(self, selected, deselected):
         self._refresh_operation_target_summary()
-        self._detail_generation += 1
+        self._clear_detail()
         generation = self._detail_generation
         if self.view_stack.currentWidget() == self.card_view:
             indexes = self.card_view.selectionModel().selectedIndexes()
         else:
             indexes = self.table_view.selectionModel().selectedRows()
-        self.detail_panel.save_btn.setEnabled(False)
         if not indexes:
             return
         rows = sorted(set(idx.row() for idx in indexes))
